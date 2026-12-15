@@ -1,50 +1,185 @@
-# Cloudflare setup: country auto-detect + static asset caching
+# Cloudflare Worker: calendar data at the edge
 
-**Status: live.** `bjjcal.app` is proxied through Cloudflare (SSL/TLS mode
-set to Full, per the redirect-loop warning below), and `country-worker.js`
-is deployed and routed at `bjjcal.app/*`. Verified against production: the
-Worker injects `window.__CF_COUNTRY__` into the homepage, a real visitor
-request auto-selected the correct country in the dropdown, and
-`calendars/*.ics` / `metadata.json` pass through byte-identical (confirmed
-via two consecutive fetches diffing clean).
+`bjjcal.app` is proxied through Cloudflare, and the Worker in `src/` is
+routed at `bjjcal.app/*`. It does two jobs:
 
-## How it's deployed
+1. **Serves all calendar data**, generated from the Smoothcomp listing by
+   the Worker itself and refreshed twice a day by its own cron. Nothing is
+   scraped by GitHub Actions or deployed to Pages.
 
-`wrangler.toml` in this directory holds the account ID and route. To
-redeploy after editing `country-worker.js`:
+   | Path | What |
+   |---|---|
+   | `/metadata.json` | Country list for the dropdown |
+   | `/calendars/<slug>.ics` | Subscribable feed per country |
+   | `/events/<slug>.json` | Upcoming-events preview per country |
+
+2. **Injects the visitor's country** into the homepage
+   (`window.__CF_COUNTRY__`) so the dropdown can pre-select it.
+
+Everything else (`/`, `/icons/...`) is passed through to the GitHub Pages
+origin, which now only hosts `static/` and redeploys only when those files
+change (`.github/workflows/deploy-pages.yml`).
+
+## How a data request is answered
+
+```
+request ─▶ edge cache hit? ──yes──▶ respond
+              │ no
+              ▼
+          KV "dataset:v1:state" (data version + slugs)
+              │ ──unknown slug──▶ 404
+              ▼
+          KV stored render for this version? ──yes──▶ cache 1h, respond
+              │ no
+              ▼
+          render from KV "dataset:v1", store the render, cache 1h, respond
+          (KV empty, first deploy only: fetch Smoothcomp now, then the same)
+```
+
+- **Edge cache** (Cache API): responses, per URL, per Cloudflare data
+  center. Query strings are ignored, so cache-busting parameters from
+  calendar apps don't bypass it. Responses carry `ETag`/`Last-Modified`,
+  so polling clients get `304`s.
+- **KV** (`DATA` binding), shared by every data center:
+  - `dataset:v1`: the last good dataset (the parsed listing, grouped by
+    country, about 200 KB). Only a refresh that fetched *and* parsed
+    successfully replaces it, so if Smoothcomp is down or changes its page
+    layout, the site keeps serving the last good data (and logs the
+    failure) instead of erroring.
+  - `dataset:v1:state`: that dataset's `fetchedAt` and slugs, so a request
+    can find its stored render without parsing the dataset.
+  - `render:v1:<fetchedAt>:<kind>[:<slug>]`: each file, rendered by the
+    first request that needed it after a refresh. Every other data center
+    reads it instead of rendering again. Kept 3 days, then expired by KV.
+- **Upstream**: one fetch of `smoothcomp.com/en/events/upcoming` per
+  refresh, covering every country.
+
+The only case that returns an error (`503`, `Retry-After: 300`) is KV
+being empty *and* Smoothcomp being unreachable, which can only happen
+before the first successful fetch.
+
+## How the data is refreshed
+
+An hourly Cron Trigger (`wrangler.toml`) runs `refreshIfDue`, which
+fetches Smoothcomp only when the stored data predates the latest 06:00 or
+18:00 UTC. So the listing is parsed twice a day, a failed attempt is
+retried the next hour, and the runs in between only read one KV key. A
+refresh writes `dataset:v1`, then `dataset:v1:state`; the next request for
+each file renders and stores it for the new version.
+
+If the data is ever more than 24 hours old (the cron has stopped
+running), requests also start a background refresh, at most once an hour
+per isolate, and responses are edge-cached for 5 minutes instead of an
+hour, so a recovery shows up quickly.
+
+Slugs, event UIDs and feed contents are what the old Python generator
+produced (checked against its output on the live listing), so existing
+subscriptions carry on unchanged. The bytes match too, with one exception.
+Where an escape like `\,` falls exactly on the 75-octet fold, Python's
+`icalendar` splits it across the fold and this Worker keeps it whole. Both
+are valid RFC 5545 and unfold to the same text. `test/ical.test.js` pins
+the output.
+
+## Deploying
+
+Requires an authenticated wrangler session (`npx wrangler login`, or a
+`CLOUDFLARE_API_TOKEN` scoped to Workers, Workers KV and the `bjjcal.app`
+zone).
 
 ```
 cd cloudflare
-npx wrangler deploy
+npm test
+npx wrangler@4 deploy
 ```
 
-This requires an authenticated `wrangler` session (`npx wrangler login`,
-or a `CLOUDFLARE_API_TOKEN` env var scoped to Workers + zone for
-`bjjcal.app`). `wrangler deploy --dry-run` bundles the script without
-publishing, useful for catching syntax errors before touching production.
+Deploying also registers the hourly cron. The KV namespace was created by
+the first deploy, and its id is pinned in `wrangler.toml` so every deploy
+uses the same data. `npx wrangler@4 deploy --dry-run` bundles without
+publishing.
 
-## Re-verifying after a change
+**Rolling back**: `npx wrangler@4 rollback` restores the previous Worker
+version. GitHub Pages stopped hosting the data files at the cutover
+(2026-12-15), so only roll back to a version deployed on or after that
+date. Older versions pass data URLs through to Pages, which now 404s them.
+
+## Checking on it
 
 ```
+# Data age: generated_at should be under about 13 hours old
+curl -s https://bjjcal.app/metadata.json | grep generated_at
+
+# Second request should report cf-cache-status: HIT
+curl -sI https://bjjcal.app/calendars/australia.ics | grep -iE 'cf-cache-status|etag'
+
+# Country injection on the homepage
 curl -s https://bjjcal.app/ | grep -oE '<script>window\.__CF_COUNTRY__=[^<]*</script>'
-curl -sI https://bjjcal.app/calendars/australia.ics | grep -iE 'content-type|cf-ray'
 ```
 
-The first should show an injected script tag with a 2-letter ISO code (or
-whatever Cloudflare resolves your request's country to); the second
-confirms the Worker is still leaving calendar files untouched - it's
-scoped to only rewrite `/` and `/index.html`, but this is what actually
-proves that scoping holds against live traffic.
+The page's "Updated ..." line shows the same `generated_at`, so stale data
+is visible to anyone looking at the site.
 
-If the country matches one in `metadata.json`, the site's dropdown
-pre-selects it automatically; otherwise it just falls back to "Select a
-country...".
+Logs (refresh successes and failures) are in the dashboard under the
+Worker's **Observability** tab, or live via `npx wrangler@4 tail`. Log
+lines start with `Refreshed:`, `Refresh from upstream failed:`,
+`No data to serve:` or `Could not store render`. A failed cron run also
+shows as an error under the Worker's **Cron Events**.
 
-### The manual dashboard steps, for reference
+**Force a refresh now**: delete both data keys, then purge the edge cache
+(Caching → Configuration → Purge Everything), so the next request reaches
+the Worker and refetches. Deleting only the state key is not enough: it
+is rebuilt from the dataset.
 
-These are already done for the current setup, kept here in case the zone
-or Worker ever needs to be rebuilt from scratch in the dashboard instead
-of via `wrangler`.
+```
+npx wrangler@4 kv key delete dataset:v1:state --binding DATA --remote
+npx wrangler@4 kv key delete dataset:v1 --binding DATA --remote
+```
+
+## CPU budget (Workers Free)
+
+The account is on Workers Free, which allows 10 ms of CPU per request or
+cron run. Cloudflare tolerates a Worker exceeding that infrequently, but
+one that does so consistently gets cut off (error 1102). That is why the
+costly work happens about twice a day and everything else is cheap.
+Measured in production on 2026-12-15:
+
+| Work | CPU | How often |
+|---|---|---|
+| Edge-cache hit | 0-1 ms | most requests |
+| Edge miss served from a stored render, or a 404 | 1 ms | per data center, at most hourly per file |
+| Rendering and storing a file | 2-4 ms; the US feed 17 ms | once per file per refresh |
+| Refresh (fetching and parsing the listing) | 26 ms | twice a day |
+| Cron run with nothing to do | about 1 ms (one small KV read, like a 404) | 22 times a day |
+
+If one of the expensive steps is cut off, nothing is lost: an unstored
+render is retried by the next request for that file, and a failed refresh
+by the next hourly run, with the last good data served meanwhile. If
+`generated_at` stops advancing and the logs show `exceededCpu`, that's
+why, and Workers Paid ($5/month, 30 s per request) removes the limit.
+
+KV usage stays well inside Free's daily limits: about 250 writes (two
+refreshes, each writing the dataset, the state and up to 123 renders)
+of 1,000, and reads only on edge-cache misses.
+
+## Local development
+
+```
+npm test                       # unit tests, no dependencies
+npx wrangler@4 dev             # local Worker, fetches the real listing
+npx wrangler@4 dev --var UPSTREAM_URL:http://127.0.0.1:9000/listing.html
+                               # ...or a saved copy served locally
+```
+
+`UPSTREAM_URL` only exists for local testing; production uses the real
+listing URL. To run the cron locally, start `wrangler dev` with
+`--test-scheduled` and request
+`http://localhost:8787/__scheduled?cron=0+*+*+*+*`.
+
+---
+
+## Rebuilding the zone from scratch
+
+These are already done, kept in case the zone or Worker ever needs to be
+rebuilt.
 
 **1. Proxy the domain (orange-cloud it).** DNS tab → find the `bjjcal.app`
 (and `www`, if used) records → click the grey cloud icon to turn it
@@ -55,13 +190,10 @@ valid HTTPS and force-redirects HTTP → HTTPS, so leaving the mode on
 back to HTTPS, producing an infinite redirect loop that takes the site
 down. This is the single most common way this kind of setup breaks.
 
-**2. Create the Worker.** Workers & Pages → Create → Create Worker →
-replace the default script with the contents of `country-worker.js` →
-Deploy.
-
-**3. Route it at the domain.** On the Worker's Triggers tab (or Websites →
-bjjcal.app → Workers Routes), add a route: `bjjcal.app/*` (and
-`www.bjjcal.app/*` too if that subdomain is live).
+**2. Deploy the Worker** with `npx wrangler@4 deploy` as above. It
+creates the Worker, its route (`bjjcal.app/*`, from `wrangler.toml`) and
+its cron. On a different account, first remove the KV namespace `id` from
+`wrangler.toml` so the deploy creates a new namespace, then pin the new id.
 
 ---
 
@@ -70,13 +202,11 @@ bjjcal.app → Workers Routes), add a route: `bjjcal.app/*` (and
 `static/icons/chevron-down.svg` (the select-dropdown arrow) is a small,
 effectively-immutable file, but GitHub Pages sends the same
 `Cache-Control: max-age=600` (10 minutes) on it as it does on `index.html`
-and the daily-regenerated `.ics` calendars - there's no way to configure
-GitHub Pages to treat it differently, since it's static hosting with no
-per-path config.
+- there's no way to configure GitHub Pages to treat it differently, since
+it's static hosting with no per-path config.
 
-Once the domain is proxied (step 1 above), a **Cache Rule** lets Cloudflare
-override that at the edge for just this path, with nothing beyond what's
-already been provisioned - no Worker, no KV, no build step:
+Since the domain is proxied, a **Cache Rule** lets Cloudflare override
+that at the edge for just this path:
 
 **Rules → Overview → Create rule → Cache Rule**
 
@@ -88,10 +218,8 @@ already been provisioned - no Worker, no KV, no build step:
     changes)
   - Browser Cache TTL: **1 month**
 
-This means the first visitor after the rule goes live fetches the icon
-once; every visitor after that, and every repeat visit, gets it from
-Cloudflare's edge or straight from the browser's own disk cache, without a
-round trip to GitHub at all.
+The Worker passes `/icons/` requests straight through, so the rule
+applies to them as before.
 
 **Trade-off:** because there's no content hash in the filename (no build
 step generates one), if `chevron-down.svg` is ever edited, browsers and

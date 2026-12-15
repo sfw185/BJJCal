@@ -1,18 +1,17 @@
-name: Update Calendar
+name: Deploy site
 
+# Publishes the static page (index.html, icons) to GitHub Pages. Calendar
+# data is not built here: the Cloudflare Worker in cloudflare/ generates
+# metadata.json, calendars/*.ics and events/*.json on demand from
+# Smoothcomp, so there is no schedule and this only runs when the page
+# itself changes.
 on:
-  schedule:
-    # Run daily at 6 AM UTC
-    - cron: '0 6 * * *'
-  workflow_dispatch: # Allow manual trigger
   push:
     branches: [main]
     paths:
-      - 'generate_static.py'
-      - 'scraper.py'
-      - 'calendar_gen.py'
-      - 'static/index.html'
-      - '.github/workflows/update.yml'
+      - 'static/**'
+      - '.github/workflows/deploy-pages.yml'
+  workflow_dispatch: # Allow manual trigger
 
 # Allow deployment to GitHub Pages
 permissions:
@@ -29,23 +28,11 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 5
 
     steps:
       - name: Checkout
         uses: actions/checkout@v7
-
-      - name: Setup Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: '3.12'
-          cache: 'pip'
-
-      - name: Install dependencies
-        run: pip install -r requirements.txt
-
-      - name: Generate static files
-        run: python generate_static.py
 
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v5
