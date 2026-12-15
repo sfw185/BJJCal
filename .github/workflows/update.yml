@@ -27,12 +27,9 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  scrape-and-deploy:
+  build:
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
 
     steps:
       - name: Checkout
@@ -55,6 +52,20 @@ jobs:
         with:
           path: static/
 
+  # Deploy runs as its own job, not as a step after the upload. The
+  # artifact list API is eventually consistent: deploy-pages queried it
+  # ~0.3s after the upload finalized and intermittently got "Found 0
+  # artifact(s)". Waiting on a separate job gives the listing time to
+  # catch up (this is the layout GitHub's own Pages starter uses).
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
+    steps:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v5
