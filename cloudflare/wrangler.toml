@@ -10,11 +10,14 @@ routes = [
   { pattern = "bjjcal.app/*", zone_name = "bjjcal.app" }
 ]
 
-# Last good calendar dataset. No id needed: wrangler creates the namespace
-# on the first deploy and reuses it after that.
+# Last good dataset, its state and stored renders; drop the id to have a deploy create a fresh namespace.
 kv_namespaces = [
-  { binding = "DATA" }
+  { binding = "DATA", id = "abcb299a42f948d1b3e07c51f55c0435" }
 ]
+
+# Hourly, but it only refreshes after 06:00 and 18:00 UTC (see refreshIfDue), retrying hourly if that fails.
+[triggers]
+crons = ["0 * * * *"]
 
 # Keep logs (refresh successes and failures) viewable in the dashboard.
 [observability]

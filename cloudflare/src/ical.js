@@ -55,8 +55,11 @@ export function renderCalendar(country, fetchedAt) {
   return lines.map((line) => fold(line)).join('\r\n') + '\r\n';
 }
 
+const NEEDS_ESCAPE = /[\\;,\r\n]/;
+
 /** RFC 5545 TEXT escaping, in the same order the icalendar library applies it. */
 export function escapeText(text) {
+  if (!NEEDS_ESCAPE.test(text)) return text;
   return text
     .replaceAll('\\N', '\n')
     .replaceAll('\\', '\\\\')
@@ -74,6 +77,8 @@ export function escapeText(text) {
  * after a backslash (so an escape like \, stays on one line).
  */
 export function fold(line, limit = 75) {
+  // Short ASCII lines, nearly all of them, can't reach the limit in bytes.
+  if (line.length < limit && !NON_ASCII.test(line)) return line;
   const out = [];
   let current = [];
   let bytes = 0;
@@ -98,6 +103,8 @@ export function fold(line, limit = 75) {
   if (current.length) out.push(current.join(''));
   return out.join('\r\n ');
 }
+
+const NON_ASCII = /[^\x00-\x7f]/;
 
 function utf8Length(char) {
   const cp = char.codePointAt(0);
