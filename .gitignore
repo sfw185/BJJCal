@@ -1,13 +1,7 @@
-__pycache__/
-*.py[cod]
-venv/
 .env
-*.db
-*.db-wal
-*.db-shm
 .DS_Store
 
-# Generated static files (created by GitHub Actions)
-static/calendars/
-static/events/
-static/metadata.json
+# Cloudflare Worker local state
+node_modules/
+.wrangler/
+.dev.vars
