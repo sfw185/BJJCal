@@ -3,8 +3,9 @@
 `bjjcal.app` is proxied through Cloudflare, and the Worker in `src/` is
 routed at `bjjcal.app/*`. It does two jobs:
 
-1. **Serves all calendar data**, generated on demand from the Smoothcomp
-   listing. There is no scheduled scrape or deploy.
+1. **Serves all calendar data**, generated from the Smoothcomp listing by
+   the Worker itself and refreshed twice a day by its own cron. Nothing is
+   scraped by GitHub Actions or deployed to Pages.
 
    | Path | What |
    |---|---|
@@ -25,35 +26,59 @@ change (`.github/workflows/deploy-pages.yml`).
 request ─▶ edge cache hit? ──yes──▶ respond
               │ no
               ▼
-          KV "dataset:v1" ──fresh (< 6h)──▶ render, cache 1h, respond
-              │ stale                 │
-              │                       └─ empty (first deploy only):
-              ▼                          fetch Smoothcomp now, store, respond
-          render from stale data, cache 5 min, respond,
-          and refresh from Smoothcomp in the background
+          KV "dataset:v1:state" (data version + slugs)
+              │ ──unknown slug──▶ 404
+              ▼
+          KV stored render for this version? ──yes──▶ cache 1h, respond
+              │ no
+              ▼
+          render from KV "dataset:v1", store the render, cache 1h, respond
+          (KV empty, first deploy only: fetch Smoothcomp now, then the same)
 ```
 
-- **Edge cache** (Cache API): rendered responses, per URL, per Cloudflare
-  data center. Query strings are ignored, so cache-busting parameters from
+- **Edge cache** (Cache API): responses, per URL, per Cloudflare data
+  center. Query strings are ignored, so cache-busting parameters from
   calendar apps don't bypass it. Responses carry `ETag`/`Last-Modified`,
   so polling clients get `304`s.
-- **KV** (`DATA` binding): the last good dataset (the parsed listing,
-  grouped by country, about 200 KB), shared by every data center. It is
-  only replaced by a refresh that fetched *and* parsed successfully, so if
-  Smoothcomp is down or changes its page layout, the site keeps serving
-  the last good data (and logs the failure) instead of erroring.
+- **KV** (`DATA` binding), shared by every data center:
+  - `dataset:v1`: the last good dataset (the parsed listing, grouped by
+    country, about 200 KB). Only a refresh that fetched *and* parsed
+    successfully replaces it, so if Smoothcomp is down or changes its page
+    layout, the site keeps serving the last good data (and logs the
+    failure) instead of erroring.
+  - `dataset:v1:state`: that dataset's `fetchedAt` and slugs, so a request
+    can find its stored render without parsing the dataset.
+  - `render:v1:<fetchedAt>:<kind>[:<slug>]`: each file, rendered by the
+    first request that needed it after a refresh. Every other data center
+    reads it instead of rendering again. Kept 3 days, then expired by KV.
 - **Upstream**: one fetch of `smoothcomp.com/en/events/upcoming` per
-  refresh, covering every country. Retries back off for 5 minutes after a
-  failure.
+  refresh, covering every country.
 
 The only case that returns an error (`503`, `Retry-After: 300`) is KV
 being empty *and* Smoothcomp being unreachable, which can only happen
 before the first successful fetch.
 
-Slugs, event UIDs and the `.ics` output are byte-for-byte what the old
-Python generator produced (checked against its output on the live
-listing), so existing subscriptions carry on unchanged. `test/ical.test.js`
-pins that output.
+## How the data is refreshed
+
+An hourly Cron Trigger (`wrangler.toml`) runs `refreshIfDue`, which
+fetches Smoothcomp only when the stored data predates the latest 06:00 or
+18:00 UTC. So the listing is parsed twice a day, a failed attempt is
+retried the next hour, and the runs in between only read one KV key. A
+refresh writes `dataset:v1`, then `dataset:v1:state`; the next request for
+each file renders and stores it for the new version.
+
+If the data is ever more than 24 hours old (the cron has stopped
+running), requests also start a background refresh, at most once an hour
+per isolate, and responses are edge-cached for 5 minutes instead of an
+hour, so a recovery shows up quickly.
+
+Slugs, event UIDs and feed contents are what the old Python generator
+produced (checked against its output on the live listing), so existing
+subscriptions carry on unchanged. The bytes match too, with one exception.
+Where an escape like `\,` falls exactly on the 75-octet fold, Python's
+`icalendar` splits it across the fold and this Worker keeps it whole. Both
+are valid RFC 5545 and unfold to the same text. `test/ical.test.js` pins
+the output.
 
 ## Deploying
 
@@ -67,33 +92,20 @@ npm test
 npx wrangler@4 deploy
 ```
 
-The first deploy creates the KV namespace automatically (wrangler 4
-provisions bindings that have no `id`). `npx wrangler@4 deploy --dry-run`
-bundles without publishing.
+Deploying also registers the hourly cron. The KV namespace was created by
+the first deploy, and its id is pinned in `wrangler.toml` so every deploy
+uses the same data. `npx wrangler@4 deploy --dry-run` bundles without
+publishing.
 
-### First cutover from GitHub Pages data files
-
-Do these in order. Until step 3, GitHub Pages still holds the old
-generated files, so rolling back the Worker is enough to undo everything.
-
-1. **Deploy the Worker** from this branch (above).
-2. **Warm it and verify** (the first request fetches Smoothcomp, a few
-   seconds):
-   ```
-   curl -s https://bjjcal.app/metadata.json | head -5
-   curl -sI https://bjjcal.app/calendars/australia.ics
-   ```
-   Expect `200`, `content-type: text/calendar; charset=utf-8`, and today's
-   `generated_at`. A `503` means the Worker could not fetch Smoothcomp:
-   check the logs (below). If Smoothcomp refuses requests from Cloudflare,
-   roll back with `npx wrangler@4 rollback` and stop here.
-3. **Merge**. The Pages workflow redeploys `static/` without the old data
-   files, and the schedule is gone.
+**Rolling back**: `npx wrangler@4 rollback` restores the previous Worker
+version. GitHub Pages stopped hosting the data files at the cutover
+(2026-12-15), so only roll back to a version deployed on or after that
+date. Older versions pass data URLs through to Pages, which now 404s them.
 
 ## Checking on it
 
 ```
-# Data age: generated_at should never be much more than 6h old
+# Data age: generated_at should be under about 13 hours old
 curl -s https://bjjcal.app/metadata.json | grep generated_at
 
 # Second request should report cf-cache-status: HIT
@@ -108,25 +120,45 @@ is visible to anyone looking at the site.
 
 Logs (refresh successes and failures) are in the dashboard under the
 Worker's **Observability** tab, or live via `npx wrangler@4 tail`. Log
-lines start with `Refreshed:`, `Refresh from upstream failed:` or
-`No data to serve:`.
+lines start with `Refreshed:`, `Refresh from upstream failed:`,
+`No data to serve:` or `Could not store render`. A failed cron run also
+shows as an error under the Worker's **Cron Events**.
 
-**Force a refresh now**: delete the stored dataset, then purge the edge
-cache (Caching → Configuration → Purge Everything) so the next request
-reaches the Worker and refetches:
+**Force a refresh now**: delete both data keys, then purge the edge cache
+(Caching → Configuration → Purge Everything), so the next request reaches
+the Worker and refetches. Deleting only the state key is not enough: it
+is rebuilt from the dataset.
 
 ```
+npx wrangler@4 kv key delete dataset:v1:state --binding DATA --remote
 npx wrangler@4 kv key delete dataset:v1 --binding DATA --remote
 ```
 
-## CPU budget
+## CPU budget (Workers Free)
 
-A refresh (parsing the ~1 MB listing page) takes roughly 6-15 ms of CPU;
-every other request takes 1-2 ms. Workers Paid allows 30 s per request.
-On Workers Free (10 ms) refreshes could intermittently be cut off.
-Visitors would still get the last good data, but it would stop updating:
-if `generated_at` stops advancing and the logs show exceeded-CPU errors,
-that's why.
+The account is on Workers Free, which allows 10 ms of CPU per request or
+cron run. Cloudflare tolerates a Worker exceeding that infrequently, but
+one that does so consistently gets cut off (error 1102). That is why the
+costly work happens about twice a day and everything else is cheap.
+Measured in production on 2026-12-15:
+
+| Work | CPU | How often |
+|---|---|---|
+| Edge-cache hit | 0-1 ms | most requests |
+| Edge miss served from a stored render, or a 404 | 1 ms | per data center, at most hourly per file |
+| Rendering and storing a file | 2-4 ms; the US feed 17 ms | once per file per refresh |
+| Refresh (fetching and parsing the listing) | 26 ms | twice a day |
+| Cron run with nothing to do | about 1 ms (one small KV read, like a 404) | 22 times a day |
+
+If one of the expensive steps is cut off, nothing is lost: an unstored
+render is retried by the next request for that file, and a failed refresh
+by the next hourly run, with the last good data served meanwhile. If
+`generated_at` stops advancing and the logs show `exceededCpu`, that's
+why, and Workers Paid ($5/month, 30 s per request) removes the limit.
+
+KV usage stays well inside Free's daily limits: about 250 writes (two
+refreshes, each writing the dataset, the state and up to 123 renders)
+of 1,000, and reads only on edge-cache misses.
 
 ## Local development
 
@@ -138,7 +170,9 @@ npx wrangler@4 dev --var UPSTREAM_URL:http://127.0.0.1:9000/listing.html
 ```
 
 `UPSTREAM_URL` only exists for local testing; production uses the real
-listing URL.
+listing URL. To run the cron locally, start `wrangler dev` with
+`--test-scheduled` and request
+`http://localhost:8787/__scheduled?cron=0+*+*+*+*`.
 
 ---
 
@@ -158,7 +192,8 @@ down. This is the single most common way this kind of setup breaks.
 
 **2. Deploy the Worker** with `npx wrangler@4 deploy` as above. It
 creates the Worker, its route (`bjjcal.app/*`, from `wrangler.toml`) and
-its KV namespace.
+its cron. On a different account, first remove the KV namespace `id` from
+`wrangler.toml` so the deploy creates a new namespace, then pin the new id.
 
 ---
 
