@@ -227,3 +227,26 @@ Cloudflare's edge will keep serving the old bytes for up to a month unless
 you either purge the cache for that path (Caching → Configuration → Purge
 Cache → Custom Purge → enter the URL) or rename the file so its URL
 changes.
+
+---
+
+## Compressing the calendar feeds
+
+Cloudflare compresses JSON and HTML by default but not `text/calendar`,
+so a **Compression Rule** (set up 2026-12-15) turns it on for the feeds.
+That shrinks the US feed from 194 KB to about 17 KB on every poll.
+
+**Rules → Overview → Create rule → Compression Rule**
+
+- Rule name: `Compress calendar feeds`
+- When incoming requests match: **Custom filter expression**:
+  `(http.response.content_type.media_type eq "text/calendar")`
+- Compression options: **Enable Brotli and Gzip Compression**
+
+Compressed responses carry weak ETags (`W/"..."`). The edge cache and the
+Worker both still answer those with `304`. A client that accepts only
+Zstandard gets the feed uncompressed.
+
+To check it: `curl -sI -H 'Accept-Encoding: gzip'
+https://bjjcal.app/calendars/australia.ics | grep -i content-encoding`
+should print `content-encoding: gzip`.
