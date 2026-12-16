@@ -36,8 +36,13 @@ import { buildDataset, countriesBySlug, renderMetadata, renderEventList } from '
 import { renderCalendar } from './ical.js';
 
 const DATASET_KEY = 'dataset:v1';
-const STATE_KEY = 'dataset:v1:state'; // { fetchedAt, slugs }, so requests can find stored renders without parsing the dataset
+const STATE_KEY = 'dataset:v1:state'; // { version, fetchedAt, slugs }, so requests can find stored renders without parsing the dataset
 const FORMAT_VERSION = 1; // bump after an output change: invalidates client ETags and stored renders
+// Bump when parsing rules change: the next hourly cron run then refreshes
+// data built under the old rules instead of waiting for the next of
+// REFRESH_HOURS_UTC. Data stored without a version is 1.
+// 2: drops season/lifetime passes and other weeks-long listings (MAX_EVENT_DAYS).
+export const DATASET_VERSION = 2;
 
 const HOUR_MS = 60 * 60 * 1000;
 const REFRESH_HOURS_UTC = [6, 18]; // data is refreshed once after each of these, so every 12 hours
@@ -80,17 +85,19 @@ export default {
 
 /**
  * Cron entry point, run hourly. Refreshes from Smoothcomp only once the
- * stored data predates the latest of REFRESH_HOURS_UTC, so the listing is
- * parsed twice a day and a failed refresh is retried an hour later.
- * Returns whether it refreshed.
+ * stored data predates the latest of REFRESH_HOURS_UTC, or was built under
+ * older parsing rules (DATASET_VERSION), so the listing is parsed twice a
+ * day and a failed refresh is retried an hour later. Returns whether it
+ * refreshed.
  */
 export async function refreshIfDue(env, now = Date.now()) {
   const due = latestScheduledRefresh(now);
+  const current = (data) => data.version === DATASET_VERSION && Date.parse(data.fetchedAt) >= due;
   const state = await env.DATA.get(STATE_KEY, { type: 'json' });
-  if (state && Date.parse(state.fetchedAt) >= due) return false;
+  if (state && current(state)) return false;
   if (!state) {
     const stored = await env.DATA.get(DATASET_KEY, { type: 'json' });
-    if (stored && Date.parse(stored.fetchedAt) >= due) {
+    if (stored && current(stored)) {
       await env.DATA.put(STATE_KEY, JSON.stringify(stateOf(stored))); // dataset from before the state key existed
       return false;
     }
@@ -212,7 +219,7 @@ async function loadState(env, ctx) {
 }
 
 function stateOf(dataset) {
-  return { fetchedAt: dataset.fetchedAt, slugs: dataset.countries.map((c) => c.slug) };
+  return { version: dataset.version, fetchedAt: dataset.fetchedAt, slugs: dataset.countries.map((c) => c.slug) };
 }
 
 function renderKey(fetchedAt, route) {
@@ -238,7 +245,7 @@ async function refreshDataset(env) {
     const events = parseListing(await res.text());
     // Never replace good data with an empty calendar.
     if (!events.length) throw new ScrapeError('listing parsed but contained no BJJ events');
-    dataset = buildDataset(events, new Date().toISOString());
+    dataset = { version: DATASET_VERSION, ...buildDataset(events, new Date().toISOString()) };
   } catch (err) {
     lastRefreshFailure = Date.now();
     console.error(`Refresh from upstream failed: ${err.name}: ${err.message}`);

@@ -64,6 +64,19 @@ test('cleans names, cities, countries and dates like the original scraper', () =
   assert.equal(bad.end, null);
 });
 
+test('drops passes and other listings that span weeks', () => {
+  const events = parseListing(listing([
+    raw({ id: 1, title: 'Lifetime Pass (Team)', startdate: '2026-12-01', enddate: '2026-12-31' }),
+    raw({ id: 2, title: '2027 BJJ Tour Season Pass', startdate: '2027-01-01', enddate: '2027-12-31' }),
+    raw({ id: 3, title: 'Two-week camp', startdate: '2027-07-01', enddate: '2027-07-14' }),
+    raw({ id: 4, title: 'Too long', startdate: '2027-07-01', enddate: '2027-07-15' }),
+    raw({ id: 5, title: 'Kids camp', startdate: '2027-06-21', enddate: '2027-06-25' }),
+    raw({ id: 6, title: 'Typo range', startdate: '2027-08-10', enddate: '2026-08-10' }), // clamped to 1 day
+    raw({ id: 7, title: 'Undated', startdate: null, enddate: null }),
+  ]));
+  assert.deepEqual(events.map((e) => e.name), ['Kids camp', 'Two-week camp', 'Typo range', 'Undated']);
+});
+
 test('fails loudly when the page layout changes', () => {
   assert.throws(() => parseListing('<html>redesigned</html>'), ScrapeError);
   assert.throws(() => parseListing(listing([], { 1: [{ id: 9, name: 'Judo' }] })), /no Jiu-Jitsu/);

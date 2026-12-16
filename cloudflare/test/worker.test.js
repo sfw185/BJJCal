@@ -1,5 +1,6 @@
 import { test, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
+import { DATASET_VERSION } from '../src/worker.js';
 
 /**
  * Minimal stand-ins for the Workers runtime: KV, the edge cache, and the
@@ -81,10 +82,16 @@ async function get(worker, path, init) {
   return response;
 }
 
-/** Store a one-country dataset fetched at `fetchedAt`, with its state key unless told otherwise. */
-function store({ fetchedAt, name = 'Stored Event', state = true, stateFetchedAt = fetchedAt }) {
+/**
+ * Store a one-country dataset fetched at `fetchedAt`, with its state key
+ * unless told otherwise. `version: null` stores it without a version, as
+ * data from before DATASET_VERSION existed.
+ */
+function store({ fetchedAt, name = 'Stored Event', state = true, stateFetchedAt = fetchedAt, version = DATASET_VERSION }) {
   const iso = new Date(fetchedAt).toISOString();
+  const versioned = version === null ? {} : { version };
   kv.set(DATASET_KEY, JSON.stringify({
+    ...versioned,
     fetchedAt: iso,
     totalEvents: 1,
     countries: [{
@@ -93,7 +100,7 @@ function store({ fetchedAt, name = 'Stored Event', state = true, stateFetchedAt 
     }],
   }));
   if (state) {
-    kv.set(STATE_KEY, JSON.stringify({ fetchedAt: new Date(stateFetchedAt).toISOString(), slugs: ['australia'] }));
+    kv.set(STATE_KEY, JSON.stringify({ ...versioned, fetchedAt: new Date(stateFetchedAt).toISOString(), slugs: ['australia'] }));
   }
   return iso;
 }
@@ -109,7 +116,9 @@ test('first request fetches upstream, stores dataset, state and render, and cach
   assert.equal(upstreamCalls, 1);
   const dataset = JSON.parse(kv.get(DATASET_KEY));
   assert.equal(dataset.totalEvents, 1);
-  assert.deepEqual(JSON.parse(kv.get(STATE_KEY)), { fetchedAt: dataset.fetchedAt, slugs: ['australia'] });
+  assert.deepEqual(JSON.parse(kv.get(STATE_KEY)), {
+    version: DATASET_VERSION, fetchedAt: dataset.fetchedAt, slugs: ['australia'],
+  });
   assert.deepEqual(renderKeys(), [`render:v1:${dataset.fetchedAt}:calendar:australia`]);
   assert.ok(kvOptions.get(renderKeys()[0]).expirationTtl > 0, 'stored renders expire');
   assert.ok(edge.has('https://bjjcal.app/calendars/australia.ics'));
@@ -285,7 +294,28 @@ test('cron writes the state key for a current dataset stored without one', async
   const fetchedAt = store({ fetchedAt: mod.latestScheduledRefresh(now), state: false });
   assert.equal(await mod.refreshIfDue(env(), now), false);
   assert.equal(upstreamCalls, 0);
-  assert.deepEqual(JSON.parse(kv.get(STATE_KEY)), { fetchedAt, slugs: ['australia'] });
+  assert.deepEqual(JSON.parse(kv.get(STATE_KEY)), { version: DATASET_VERSION, fetchedAt, slugs: ['australia'] });
+});
+
+test('data built under older parsing rules is served until the next hourly cron refreshes it', async () => {
+  const mod = await freshModule();
+  const now = Date.now();
+  store({ fetchedAt: mod.latestScheduledRefresh(now), version: null });
+
+  // Requests keep serving it and never parse: the CPU budget is the cron's.
+  const res = await get(mod.default, '/events/australia.json');
+  assert.equal((await res.json())[0].name, 'Stored Event');
+  assert.equal(upstreamCalls, 0);
+
+  assert.equal(await mod.refreshIfDue(env(), now), true, 'refreshed although not time-due');
+  assert.equal(JSON.parse(kv.get(STATE_KEY)).version, DATASET_VERSION);
+  assert.match(kv.get(DATASET_KEY), /Gold Coast Open/);
+  assert.equal(await mod.refreshIfDue(env(), now), false, 'then done until the next scheduled time');
+
+  // Same without a state key, as the dataset stands in for it.
+  kv.clear();
+  store({ fetchedAt: mod.latestScheduledRefresh(now), version: 1, state: false });
+  assert.equal(await (await freshModule()).refreshIfDue(env(), now), true);
 });
 
 test('a failed cron refresh keeps the last good data and reports the failure', async () => {

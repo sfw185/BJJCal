@@ -15,6 +15,17 @@
 export const LISTING_URL = 'https://smoothcomp.com/en/events/upcoming';
 export const USER_AGENT = 'SmoothcompCalendar/1.0';
 
+/**
+ * Longest listing we treat as an actual event. Smoothcomp also lists
+ * things that aren't events, such as season and lifetime passes ("Lifetime
+ * Pass (Team)", "2027 BJJ Tour Season Pass") and test events, as
+ * month- or year-long date ranges. Those sorted to the top of their
+ * country's list and blocked out whole months in subscribers' calendars.
+ * Real competitions and camps in the listing run 1-5 days, and the
+ * non-events 28+ days, so 14 leaves a wide margin on both sides.
+ */
+export const MAX_EVENT_DAYS = 14;
+
 /** Raised when the listing page cannot be parsed (layout changed). */
 export class ScrapeError extends Error {
   constructor(message) {
@@ -37,7 +48,9 @@ export function parseListing(html) {
   const bjj = all.filter((e) =>
     (e.categoryGroups ?? []).some((cg) => bjjIds.has(cg))
   );
-  const events = bjj.map(eventFromListing).filter(Boolean);
+  const events = bjj
+    .map(eventFromListing)
+    .filter((e) => e && durationDays(e) <= MAX_EVENT_DAYS);
   // Array.prototype.sort is stable, so events on the same day keep their
   // listing order, as Python's sort did.
   events.sort((a, b) => {
@@ -47,6 +60,12 @@ export function parseListing(html) {
     return a.start < b.start ? -1 : 1;
   });
   return events;
+}
+
+/** Days an event spans, inclusive (1 for a single day or no dates). */
+function durationDays({ start, end }) {
+  if (!start || !end) return 1;
+  return (Date.parse(end) - Date.parse(start)) / 86_400_000 + 1;
 }
 
 /**
