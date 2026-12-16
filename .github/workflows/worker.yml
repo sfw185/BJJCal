@@ -1,0 +1,73 @@
+name: Worker
+
+# Tests the Cloudflare Worker in cloudflare/ on every change, and deploys
+# it when the change lands on main, so merging a pull request is the
+# deploy. Needs the CLOUDFLARE_API_TOKEN repository secret (see
+# cloudflare/README.md, "Deploying").
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'cloudflare/**'
+      - '.github/workflows/worker.yml'
+  pull_request:
+    paths:
+      - 'cloudflare/**'
+      - '.github/workflows/worker.yml'
+  workflow_dispatch: # Redeploy main by hand, e.g. after a failed deploy
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    defaults:
+      run:
+        working-directory: cloudflare
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      # No dependencies to install: the tests use Node's built-in runner,
+      # and the runner image's preinstalled Node is enough.
+      - name: Run tests
+        run: node --version && npm test
+
+  deploy:
+    needs: test
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # Queue deploys rather than cancel one halfway.
+    concurrency:
+      group: worker-deploy
+      cancel-in-progress: false
+    defaults:
+      run:
+        working-directory: cloudflare
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Check for the API token
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          if [ -z "$CLOUDFLARE_API_TOKEN" ]; then
+            echo "::error::The CLOUDFLARE_API_TOKEN repository secret is not set. See cloudflare/README.md, \"Deploying\"."
+            exit 1
+          fi
+
+      # wrangler 4 needs Node 22.19+; the runner image has 24.
+      - name: Deploy
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          WRANGLER_SEND_METRICS: 'false'
+        run: >-
+          npx --yes wrangler@4 deploy
+          --tag "${GITHUB_SHA::7}"
+          --message "${GITHUB_SHA::7}: $(git log -1 --format=%s | cut -c1-80)"
