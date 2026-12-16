@@ -96,9 +96,22 @@ camps run 1-5 days.
 
 ## Deploying
 
-Requires an authenticated wrangler session (`npx wrangler login`, or a
-`CLOUDFLARE_API_TOKEN` scoped to Workers, Workers KV and the `bjjcal.app`
-zone).
+Merging to `main` is the deploy. The **Worker** workflow
+(`.github/workflows/worker.yml`) runs the tests on every pull request and
+push that touches `cloudflare/`. On `main`, a deploy job follows once they
+pass. Each Worker version is tagged with its commit's short SHA and
+subject, so the dashboard and `npx wrangler@4 versions list` show which
+commit is live. To redeploy `main` by hand, after a failed deploy for
+example, open the workflow in the Actions tab and choose **Run workflow**.
+
+The deploy job needs the `CLOUDFLARE_API_TOKEN` repository secret, a
+Cloudflare API token limited to this account and the `bjjcal.app` zone.
+Without it the job fails with an error naming the secret. To rotate it,
+create a new token (My Profile → API Tokens), replace the secret (GitHub:
+Settings → Secrets and variables → Actions), then delete the old token.
+
+Deploying from a machine still works, with an authenticated wrangler
+session (`npx wrangler login`, or such a token in `CLOUDFLARE_API_TOKEN`):
 
 ```
 cd cloudflare
@@ -115,6 +128,7 @@ publishing.
 version. GitHub Pages stopped hosting the data files at the cutover
 (2026-12-15), so only roll back to a version deployed on or after that
 date. Older versions pass data URLs through to Pages, which now 404s them.
+The next merge to `main` deploys again, so revert the bad commit too.
 
 ## Checking on it
 
